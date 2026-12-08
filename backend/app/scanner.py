@@ -177,6 +177,7 @@ class ProofWorkspace:
                 )
 
         # 助手轴机判：全库未收口为 0（与「保留邻卡点」的扫描轴互斥）
+        t_helper = time.perf_counter()
         helper_green = gap_n == 0 and smuggle_n == 0
         if self._lake:
             try:
@@ -201,6 +202,7 @@ class ProofWorkspace:
                 if helper_green
                 else "未检测到 lake，全库仍有未收口 → 助手轴红"
             )
+        helper_ms = (time.perf_counter() - t_helper) * 1000
 
         ms = (time.perf_counter() - t0) * 1000
         self.stats.check_count += 1
@@ -246,9 +248,11 @@ class ProofWorkspace:
                 "说明": lake_detail,
                 "整包绿": helper_green,
                 "命令": bool(self._lake or self._lean),
+                "探测耗时毫秒": round(helper_ms, 2),
             },
             "异常条目": unexpected,
             "耗时毫秒": round(ms, 2),
+            "探测耗时毫秒": round(ms, 2),
             "底座对齐": ok,
             "演练世代": concurrent_win.演练世代(),
             "邻包违规": neighbor_hits,

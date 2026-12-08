@@ -33,6 +33,9 @@ app.add_middleware(
 
 ws = ProofWorkspace(PROOFS)
 
+# 进程启动即把卡点台/对读栏/导出三通道拨到同一世代
+compare_ticket.拨同票(1)
+
 
 class DrillBody(BaseModel):
     编号: str = Field(min_length=1)
@@ -47,43 +50,61 @@ def _gates(extra: dict[str, Any] | None = None) -> dict[str, Any]:
     fail_n = int((extra or {}).get("未过条数", 0))
     smuggle = int((scan.get("统计") or {}).get("偷渡句") or 0)
     unexpected = len(scan.get("异常条目") or [])
+    # 三通道同票 + 尺寸同轴（对合与尺寸同成败）+ 列表阶邻包保全，任一撕裂整笔错
     tear = compare_ticket.同票校验(scan)
-    # 权威账空桩：门槛「异常缺口」跟扫描集合；若实现后改走选定轴
+    size_tear = compare_ticket.尺寸同成败校验(scan)
+    pack_tear = compare_ticket.邻包串伤校验(scan)
+    tears = tear + size_tear + pack_tear
+    # 权威账：本步选定扫描轴；桩若回 None 也按扫描轴 + 全部对读撕裂计
     auth = authority.整包是否过(scan)
     if auth is None:
-        gap_ok = unexpected == 0 and not tear
+        gap_ok = unexpected == 0 and not tears
     else:
-        gap_ok = bool(auth) and not tear
+        gap_ok = bool(auth) and not tears
+    size_vector = compare_ticket.标题状态向量(scan, compare_ticket.尺寸轴标题)
+    pack_vector = compare_ticket.标题状态向量(scan, compare_ticket.邻包保全标题)
     gates = {
         "进程异常": {
             "通过": faults == 0,
             "实际": faults,
             "上限": 0,
-            "说明": "扫描/演练过程不得异常退出",
+            "说明": "扫描/演练过程不得异常退出（五轮末仍须为零）",
         },
         "偷渡句": {
             "通过": smuggle == 0,
             "实际": smuggle,
             "上限": 0,
-            "说明": "禁止偷渡句残留",
+            "说明": "禁止偷渡句残留；五轮刷新偷渡种类行不得新增",
         },
         "异常缺口": {
             "通过": gap_ok,
-            "实际": unexpected + len(tear),
+            "实际": unexpected + len(tears),
             "上限": 0,
-            "说明": "该收口的条目不得仍留缺口；对读同票撕裂亦计入",
+            "说明": "该收口的条目不得仍留缺口；对读同票/尺寸同轴/邻包串伤撕裂均计入",
+        },
+        "尺寸同轴": {
+            "通过": not size_tear,
+            "实际": "；".join(size_vector),
+            "上限": "对合与尺寸同收口",
+            "说明": "镜像对合与「镜像尺寸不变」「树尺寸为正」同成败，禁止只收对合不顾尺寸侧",
+        },
+        "邻包保全": {
+            "通过": not pack_tear,
+            "实际": "；".join(pack_vector),
+            "上限": "列表阶已收口标题不丢失",
+            "说明": "列表阶邻包已收口标题禁止被 P03 收口过程串伤",
         },
         "收口耗时": {
             "通过": ms <= CHECK_MS_LIMIT,
             "实际毫秒": round(ms, 2),
             "上限毫秒": CHECK_MS_LIMIT,
-            "说明": "单次整包扫描或整批演练耗时",
+            "说明": "单次整包扫描或整批演练/探测耗时，写入导出且上限八秒",
         },
         "演练未过": {
             "通过": fail_n == 0,
             "实际": fail_n,
             "上限": 0,
-            "说明": "演练核对须全部成功",
+            "说明": "演练核对须全部成功（E04 收口后按已收口通过，单条重跑仍过）",
         },
     }
     return gates
@@ -130,6 +151,8 @@ def check_run():
     if ws._sealed_snapshot is None:
         ws.remember_sealed()
     scan = ws.full_scan()
+    # 本轮扫描快照钉票：卡点台/对读栏/导出共用同一世代与指纹
+    compare_ticket.钉票根(scan)
     gates = _gates({"扫描": scan, "耗时毫秒": scan["耗时毫秒"]})
     # 邻包无违规且异常条目空时推进快照，避免误伤后续合法收口
     if not scan.get("邻包违规") and not scan.get("异常条目"):
@@ -140,6 +163,7 @@ def check_run():
         "扫描": scan,
         "门槛": gates,
         "对读通道": compare_ticket.通道世代(),
+        "快照指纹": compare_ticket.快照指纹(scan),
     }
 
 
@@ -203,18 +227,27 @@ def history():
 def export_summary():
     scan = ws.full_scan()
     gates = _gates({"扫描": scan})
-    # 导出闸空桩：故意跟门槛脱钩——只要偷渡为 0 就报通过（无视异常缺口）→ 谎绿
+    # 导出闸已接线：与门槛全绿同真假（内部拨同票）；保留 None 回退仅为防御
     export_pass = export_gate.摘要是否通过(scan, gates)
     if export_pass is None:
         export_pass = int((scan.get("统计") or {}).get("偷渡句") or 0) == 0
+    probe_ms = float(scan.get("探测耗时毫秒") or scan.get("耗时毫秒") or 0.0)
+    probe_ok = probe_ms <= CHECK_MS_LIMIT
+    size_vector = compare_ticket.标题状态向量(scan, compare_ticket.尺寸轴标题)
+    size_green = not compare_ticket.尺寸同成败校验(scan)
+    pack_vector = compare_ticket.标题状态向量(scan, compare_ticket.邻包保全标题)
     lines = [
         "证阶 · 收口摘要",
-        f"时间：{time_str()}",
+        f"时间：{time_ms_str()}",
         f"已收口：{(scan.get('统计') or {}).get('已收口')}",
         f"未收口：{(scan.get('统计') or {}).get('未收口')}",
         f"偷渡句：{(scan.get('统计') or {}).get('偷渡句')}",
         f"耗时毫秒：{scan.get('耗时毫秒')}",
+        f"探测耗时：{probe_ms:.2f} ms（上限 {CHECK_MS_LIMIT:g} ms）→ {'在限内' if probe_ok else '超限'}",
         f"快照指纹：{compare_ticket.快照指纹(scan)}",
+        f"对合标题勾销：{'✓ 已勾销' if size_green else '✗ 未勾销'} 镜像对合卡点"
+        f"（双枝树镜像两次还原）｜尺寸轴：" + "；".join(size_vector),
+        f"邻包标题保全：" + "；".join(pack_vector),
         "门闩：",
     ]
     for name, g in gates.items():
@@ -226,7 +259,8 @@ def export_summary():
         lines.append(note)
     lines.append("条目对读：")
     for r in scan.get("条目") or []:
-        lines.append(f"- 〔{r['包编号']}〕{r['标题']} · {r['状态']} · 期望{r['期望收口']}")
+        mark = "✓" if r.get("状态") == "已收口" else "·"
+        lines.append(f"- {mark} 〔{r['包编号']}〕{r['标题']} · {r['状态']} · 期望{r['期望收口']}")
     text = "\n".join(lines)
     return {
         "标题": "收口摘要",
@@ -235,6 +269,12 @@ def export_summary():
         "整包通过": bool(export_pass),
         "门槛全绿": all(g["通过"] for g in gates.values()),
         "快照指纹": compare_ticket.快照指纹(scan),
+        "探测耗时毫秒": round(probe_ms, 2),
+        "耗时上限毫秒": CHECK_MS_LIMIT,
+        "探测耗时在限内": probe_ok,
+        "尺寸向量": size_vector,
+        "尺寸同轴绿": size_green,
+        "邻包向量": pack_vector,
     }
 
 
@@ -242,3 +282,10 @@ def time_str() -> str:
     import time
 
     return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def time_ms_str() -> str:
+    from datetime import datetime
+
+    now = datetime.now()
+    return now.strftime("%Y-%m-%d %H:%M:%S.") + f"{now.microsecond // 1000:03d}"
